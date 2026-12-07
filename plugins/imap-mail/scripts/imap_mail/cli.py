@@ -99,6 +99,10 @@ def parser() -> argparse.ArgumentParser:
         item_apply.add_argument("preview_hash")
         item_status = commands.add_parser(prefix + "-status", help=f"Inspect the same {label} without writes")
         item_status.add_argument("preview_id")
+    prune = commands.add_parser("prune", help="Prune old unapplied previews, downloads and optionally completed payloads without losing replay protection")
+    prune.add_argument("--max-age-days", type=int, default=14)
+    prune.add_argument("--include-completed", action="store_true")
+    prune.add_argument("--dry-run", action="store_true")
     return result
 
 
@@ -142,6 +146,14 @@ def main(argv: list[str] | None = None, *, service: Any = None) -> int:
         if args.command == "setup":
             from .setup_web import serve_setup
             return serve_setup(config_path=args.config, open_browser=not args.no_browser)
+        if args.command == "prune":
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                current = service if service is not None else make_service(args.config, args.state_dir)
+                result = current.prune_state(max_age_days=args.max_age_days,
+                                             include_completed=args.include_completed,
+                                             dry_run=args.dry_run)
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+            return 0
         name, values = request(args)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             current = service if service is not None else make_service(args.config, args.state_dir)

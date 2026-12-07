@@ -75,11 +75,11 @@ def replace_html(source, replacements):
     output = []
     events = parser.events
     if not events or events[0][0] != 0:
-        events = [(0, False)] + events
-    for index, (start, is_text) in enumerate(events):
+        events = [(0, "raw")] + events
+    for index, (start, event_kind) in enumerate(events):
         end = events[index + 1][0] if index + 1 < len(events) else len(source)
         original = source[start:end]
-        if not is_text:
+        if event_kind != "text":
             output.append(original)
             continue
         value = html.unescape(original)
@@ -109,23 +109,22 @@ def flags_argument(flags):
 
 
 class EditService(SendService):
-    def _prevent_source_replay(self, root, source, preview_id=None, message_id=None):
-        super()._prevent_source_replay(root, source, preview_id, message_id)
+    def _prevent_source_replay(self, root, source, preview_id=None, message_id=None, *, _records=None):
         if not source:
             return
-        for path in root.glob("*.json"):
-            if path.stem == preview_id:
+        records = self._replay_index(root) if _records is None else _records
+        super()._prevent_source_replay(root, source, preview_id, message_id, _records=records)
+        target_key = list(self._source_key(source))
+        for pid, entry in records.items():
+            if pid == preview_id:
                 continue
-            _, other, _ = self._load(root, path.stem)
-            immutable = other["immutable"]
-            if immutable.get("operation") != "draft_edit" or not other.get("append_attempted"):
+            if entry.get("operation") != "draft_edit" or not entry.get("append_attempted"):
                 continue
-            previous = immutable["draft_source"]
-            same_account = source["account"] == previous["account"]
-            old_source = self._source_key(previous) == self._source_key(source)
-            old_message = same_account and message_id == previous["message_id"]
-            pending_new = (same_account and other["state"] != "verified" and
-                           message_id == immutable["review"]["message_id"])
+            same_account = source["account"] == entry.get("account")
+            old_source = entry.get("draft_source") == target_key
+            old_message = same_account and message_id == entry.get("source_message_id")
+            pending_new = (same_account and entry.get("state") != "verified" and
+                           message_id == entry.get("review_message_id"))
             if old_source or old_message or pending_new:
                 raise DraftError("DRAFT_SOURCE_EDIT_ALREADY_ATTEMPTED")
 
@@ -167,6 +166,8 @@ class EditService(SendService):
         return flags
 
     def _edit_search_rows(self, status, rows):
+        if status == "OK" and rows == [None]:
+            return []
         if status != "OK" or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], bytes):
             raise DraftError("DRAFT_EDIT_SEARCH_FAILED")
         values = rows[0].split()
@@ -176,17 +177,26 @@ class EditService(SendService):
 
     def _edit_replacement(self, reader, record, raw, *, selected=False):
         review = record["immutable"]["review"]
-        status, rows = reader.client.uid("SEARCH", None, "HEADER", "Message-ID", reader.client._quote(review["message_id"]))
-        matches = self._edit_search_rows(status, rows)
-        if len(matches) != 1:
-            raise DraftError("DRAFT_EDIT_REPLACEMENT_NOT_UNIQUE")
-        uid = matches[0]
-        if uid == record["immutable"]["draft_source"]["uid"]:
-            raise DraftError("DRAFT_EDIT_REPLACEMENT_IDENTITY_MISMATCH")
         mapping = record.get("mapping")
         if record.get("appenduid_invalid"):
             raise DraftError("APPENDUID_INVALID")
-        if mapping and (mapping["uid"] != uid or mapping["uidvalidity"] != review["drafts_uidvalidity"]):
+        status, rows = reader.client.uid("SEARCH", None, "HEADER", "Message-ID", reader.client._quote(review["message_id"]))
+        matches = self._edit_search_rows(status, rows)
+        if len(matches) > 1:
+            raise DraftError("DRAFT_EDIT_REPLACEMENT_NOT_UNIQUE")
+        if len(matches) == 1:
+            uid = matches[0]
+            if mapping and (mapping["uid"] != uid or mapping["uidvalidity"] != review["drafts_uidvalidity"]):
+                raise DraftError("DRAFT_EDIT_REPLACEMENT_IDENTITY_MISMATCH")
+        elif mapping:
+            # Some providers (e.g. GoDaddy) return empty for UID SEARCH HEADER
+            # Message-ID even when APPENDUID pinned the new UID. Verify directly.
+            if mapping["uidvalidity"] != review["drafts_uidvalidity"]:
+                raise DraftError("DRAFT_EDIT_REPLACEMENT_IDENTITY_MISMATCH")
+            uid = mapping["uid"]
+        else:
+            raise DraftError("DRAFT_EDIT_REPLACEMENT_NOT_UNIQUE")
+        if uid == record["immutable"]["draft_source"]["uid"]:
             raise DraftError("DRAFT_EDIT_REPLACEMENT_IDENTITY_MISMATCH")
         saved, flags = (self._fetch_full_raw(reader, uid) if selected else
                         self._full_raw(reader, review["drafts_mailbox"], review["drafts_uidvalidity"], uid))

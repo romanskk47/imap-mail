@@ -94,19 +94,33 @@ class HtmlTextEquivalenceTests(unittest.TestCase):
                 self.assertDifferent(f'<a {attribute}="https://example.test/?a=1&amp;b=2">A</a>',
                                      f'<a {attribute}="https://example.test/?a=1&#38;b=2">A</a>')
 
+    def test_observed_provider_tag_case_normalization_is_equivalent(self):
+        # OVH Exchange lowercases HTML tag names like <SPAN> -> <span> on APPEND.
+        for original, saved in (
+            ("<SPAN>Signature</SPAN>", "<span>Signature</span>"),
+            ('<DIV class="Box">Text</DIV>', '<div class="Box">Text</div>'),
+            ("<DIV>Text</DIV>", "<div>Text</DIV>"),
+            ("<BR/>", "<br/>"),
+        ):
+            with self.subTest(original=original):
+                self.assertEqual(self.value(original), self.value(saved))
+        # Attribute names/values and raw-text tags remain exact.
+        self.assertDifferent('<div class="Box">Text</div>', '<div class="box">Text</div>')
+        self.assertDifferent('<div CLASS="Box">Text</div>', '<div class="Box">Text</div>')
+        self.assertDifferent("<SCRIPT>var a = 1;</SCRIPT>", "<script>var a = 1;</script>")
+
     def test_all_attribute_spellings_and_start_tags_remain_exact(self):
         for original, changed in (
             ('<div title="&#x27;Owner&#x27;">Text</div>', '<div title="\'Owner\'">Text</div>'),
             ('<div title="&amp;">Text</div>', '<div title="&#38;">Text</div>'),
-            ("<DIV>Text</DIV>", "<div>Text</DIV>"),
             ("<div >Text</div>", "<div>Text</div>"),
             ("<br/>", "<br />"),
         ):
             with self.subTest(original=original):
                 self.assertDifferent(original, changed)
 
-    def test_raw_end_tags_retain_case_spacing_and_garbage(self):
-        for end in ("</DIV>", "</div >", "</ div>", "</div ignored>", "</div/>", "</>", ""):
+    def test_raw_end_tags_retain_spacing_and_garbage(self):
+        for end in ("</div >", "</ div>", "</div ignored>", "</div/>", "</>", ""):
             with self.subTest(end=end):
                 self.assertDifferent("<div>Text</div>", "<div>Text" + end)
 

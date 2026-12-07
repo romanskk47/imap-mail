@@ -433,6 +433,7 @@ QUOTE_STYLE = "margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex"
 
 _CLOSING = re.compile(
     r"(?i)^\W*(pozdrawiam|pozdrowienia|z pozdrowieniami|serdecznie pozdrawiam|"
+    r"z powa[zż]aniem|powa[zż]aniem|mi[lł]ego dnia|do us[lł]yszenia|"
     r"dzi[eę]kuj[eę]|dzi[eę]ki|best|kind regards|regards|cheers|thanks|thank you|"
     r"viele gr[uü](ß|ss)e|beste gr[uü](ß|ss)e|mit freundlichen gr[uü](ß|ss)en|"
     r"liebe gr[uü](ß|ss)e|saludos|un saludo|cordialement)\b")

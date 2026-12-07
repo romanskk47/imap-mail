@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import datetime as dt
 import email
 from email import policy
-from email.headerregistry import HeaderRegistry
+from email.headerregistry import Address, HeaderRegistry
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 import fcntl
@@ -194,9 +194,18 @@ def source_html(message):
 
 
 class _HTMLTextEquivalence(HTMLParser):
-    """Locate text nodes without reconstructing or normalizing any markup."""
+    """Locate text nodes without reconstructing or normalizing any markup.
+
+    Well-formed ASCII HTML tag names are compared case-insensitively (HTML5
+    tag names are ASCII case-insensitive and providers such as Exchange
+    lowercase tags like ``<SPAN>`` to ``<span>`` on APPEND). Attribute names,
+    attribute values, whitespace, quotes, comments, declarations, raw-text
+    elements and malformed tags remain exact.
+    """
 
     RAW_TEXT_TAGS = {"script", "style", "xmp", "iframe", "noembed", "noframes", "plaintext"}
+    _START_TAG_NAME = re.compile(r"^<([A-Za-z][A-Za-z0-9-]*)([\s/>].*)$", re.DOTALL)
+    _END_TAG_NAME = re.compile(r"^</([A-Za-z][A-Za-z0-9-]*)>$")
 
     def __init__(self, source):
         super().__init__(convert_charrefs=True)
@@ -206,32 +215,35 @@ class _HTMLTextEquivalence(HTMLParser):
         self.raw_text_tag = None
         self.exact_source = False
 
-    def _record(self, text=False):
+    def _record(self, kind="raw"):
         line, column = self.getpos()
-        self.events.append((self.line_offsets[line - 1] + column, text))
+        self.events.append((self.line_offsets[line - 1] + column, kind))
 
     def handle_starttag(self, tag, attrs):
-        self._record()
+        is_raw = self.raw_text_tag is not None or tag in self.RAW_TEXT_TAGS
+        self._record("raw" if is_raw else "starttag")
         if self.raw_text_tag is None and tag in self.RAW_TEXT_TAGS:
             self.raw_text_tag = tag
 
     def handle_startendtag(self, tag, attrs):
-        self._record()
+        is_raw = self.raw_text_tag is not None or tag in self.RAW_TEXT_TAGS
+        self._record("raw" if is_raw else "starttag")
         # HTML ignores the self-closing slash on these non-void elements, but
         # HTMLParser does not enter raw-text mode for this spelling.
         if tag in self.RAW_TEXT_TAGS:
             self.exact_source = True
 
     def handle_endtag(self, tag):
-        self._record()
+        in_raw = self.raw_text_tag is not None
+        self._record("raw" if in_raw else "endtag")
         if tag == self.raw_text_tag and tag != "plaintext":
             self.raw_text_tag = None
 
     def handle_data(self, data):
-        self._record(text=self.raw_text_tag is None)
+        self._record("text" if self.raw_text_tag is None else "raw")
 
     def _markup(self, *args):
-        self._record()
+        self._record("raw")
 
     handle_comment = handle_decl = handle_pi = unknown_decl = _markup
     handle_entityref = handle_charref = _markup
@@ -242,17 +254,29 @@ class _HTMLTextEquivalence(HTMLParser):
         tokens = []
         events = self.events
         if not events or events[0][0] != 0:
-            events = [(0, False)] + events
-        for index, (start, is_text) in enumerate(events):
+            events = [(0, "raw")] + events
+        for index, (start, event_kind) in enumerate(events):
             end = events[index + 1][0] if index + 1 < len(events) else len(self.source)
             if end <= start:
                 return [("raw", self.source)]
             raw = self.source[start:end]
+            is_text = event_kind == "text"
             # A permissively parsed or incomplete construct may be reported as
             # data. Keep the entire source exact when its boundary is unclear.
             if is_text and "<" in raw:
                 return [("raw", self.source)]
-            kind, value = ("text", html.unescape(raw)) if is_text else ("raw", raw)
+            if is_text:
+                kind, value = "text", html.unescape(raw)
+            else:
+                if event_kind == "starttag":
+                    match = self._START_TAG_NAME.fullmatch(raw)
+                    if match:
+                        raw = "<" + match[1].lower() + match[2]
+                elif event_kind == "endtag":
+                    match = self._END_TAG_NAME.fullmatch(raw)
+                    if match:
+                        raw = "</" + match[1].lower() + ">"
+                kind, value = "raw", raw
             if is_text and tokens and tokens[-1][0] == "text":
                 tokens[-1] = ("text", tokens[-1][1] + value)
             else:
@@ -415,6 +439,11 @@ class DraftService:
                 bare_address(address)
             if entry.get("default_from") not in aliases:
                 raise DraftError("DEFAULT_FROM_NOT_ALLOWED")
+            if entry.get("from_name") is not None:
+                from_name = entry.get("from_name")
+                if (not isinstance(from_name, str) or not from_name.strip() or len(from_name) > 200 or
+                        any(ord(c) < 32 or ord(c) == 127 or c in "<>" for c in from_name)):
+                    raise DraftError("INVALID_FROM_NAME")
             if not isinstance(entry.get("signature"), dict):
                 raise DraftError("SIGNATURE_CONFIGURATION_REQUIRED")
         return entry, profile
@@ -746,6 +775,10 @@ class DraftService:
                 derived_cc = addresses(str(source_message.get("Cc", ""))) if source_message.get("Cc") else []
             derived_to = [a for a in derived_to if a["address"].casefold() not in own]
             derived_cc = [a for a in derived_cc if a["address"].casefold() not in own]
+            if not derived_to and to is None and source_message.get("To"):
+                # Replying to our own sent message (follow-up): keep original recipients.
+                derived_to = [a for a in addresses(str(source_message.get("To", "")))
+                              if a["address"].casefold() not in own]
             # Explicit recipients are reviewable overrides, never inferred from body text.
             to = [a["formatted"] for a in derived_to] if to is None else to
             cc = [a["formatted"] for a in derived_cc] if cc is None else cc
@@ -780,7 +813,10 @@ class DraftService:
         # it whole, or only its opening ("Pozdrawiam,\nPiotr"). Never send both.
         if plain_signature:
             while authored.endswith(plain_signature):
-                authored = authored[:-len(plain_signature)].rstrip()
+                candidate = authored[:-len(plain_signature)].rstrip()
+                if not candidate.strip():
+                    break
+                authored = candidate
             authored, overlap, warnings = signature_overlap(authored, plain_signature)
         signed_plain = authored + ("\n\n" + plain_signature if plain_signature else "")
         # One block per line: mail editors drop CSS pre-wrap and merge lines.
@@ -812,7 +848,8 @@ class DraftService:
         # RFC 2045 limits quoted-printable body lines to 76 characters, not
         # SMTP policy's default 78. Headers use the MIME-safe folding policy.
         message = EmailMessage(policy=SMTP_POLICY.clone(max_line_length=76))
-        message["From"] = selected_from
+        from_name = entry.get("from_name")
+        message["From"] = str(Address(display_name=from_name.strip(), addr_spec=selected_from)) if from_name else selected_from
         message["To"] = ", ".join(a["formatted"] for a in recipients)
         if copies:
             message["Cc"] = ", ".join(a["formatted"] for a in copies)
@@ -872,14 +909,21 @@ class DraftService:
                 os.close(directory)
         return {"status": "prepared", "preview_id": preview_id, "preview_hash": preview_hash, **review, "mailbox_writes": 0}
 
-    def _load(self, root, preview_id):
+    def _load_meta(self, root, preview_id):
+        """Read and verify only the JSON preview record without touching .eml."""
         if not isinstance(preview_id, str) or not PREVIEW_ID.fullmatch(preview_id):
             raise DraftError("INVALID_PREVIEW_ID")
         path = root / (preview_id + ".json")
         record = json.loads(private_read(path, 4 * 1024 * 1024))
-        raw = private_read(root / (preview_id + ".eml"))
         immutable = record["immutable"]
-        if immutable["preview_id"] != preview_id or digest(immutable) != record["preview_hash"] or digest(raw) != immutable["mime_sha256"]:
+        if immutable["preview_id"] != preview_id or digest(immutable) != record["preview_hash"]:
+            raise DraftError("PREVIEW_INTEGRITY_FAILED")
+        return path, record
+
+    def _load(self, root, preview_id):
+        path, record = self._load_meta(root, preview_id)
+        raw = private_read(root / (preview_id + ".eml"))
+        if digest(raw) != record["immutable"]["mime_sha256"]:
             raise DraftError("PREVIEW_INTEGRITY_FAILED")
         return path, record, raw
 

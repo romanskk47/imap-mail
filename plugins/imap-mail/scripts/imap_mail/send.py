@@ -22,8 +22,8 @@ from . import read_access
 from .fetch_response import FetchError, fetch_records, requested_fetch
 from .download import attachment_save, parse_mime
 from .rendering import SMTP_POLICY, html_to_text
-from .core import (DraftError, DraftService, MESSAGE_ID, MAX_RAW, MAX_BODY, STABLE_ID,
-                   addresses, bare_address, digest, header, profile_identity,
+from .core import (DraftError, DraftService, MESSAGE_ID, MAX_RAW, MAX_BODY, PREVIEW_ID, STABLE_ID,
+                   addresses, bare_address, digest, header, private_read, profile_identity,
                    public, semantic, text_part, write_json, write_new)
 
 
@@ -149,6 +149,11 @@ class SendService(DraftService):
             bare_address(address)
         if entry.get("default_from") not in aliases:
             raise DraftError("DEFAULT_FROM_NOT_ALLOWED")
+        if entry.get("from_name") is not None:
+            from_name = entry.get("from_name")
+            if (not isinstance(from_name, str) or not from_name.strip() or len(from_name) > 200 or
+                    any(ord(c) < 32 or ord(c) == 127 or c in "<>" for c in from_name)):
+                raise DraftError("INVALID_FROM_NAME")
         if not isinstance(entry.get("signature"), dict):
             raise DraftError("SIGNATURE_CONFIGURATION_REQUIRED")
         return entry, profile
@@ -394,21 +399,90 @@ class SendService(DraftService):
     def _source_key(self, source):
         return tuple(source.get(k) for k in ("account", "mailbox", "uidvalidity", "uid"))
 
-    def _prevent_source_replay(self, root, source, preview_id=None, message_id=None):
+    def _replay_entry(self, record, st):
+        immutable = record["immutable"]
+        previous = immutable.get("draft_source")
+        return {
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "operation": immutable.get("operation", "draft"),
+            "account": immutable["review"]["account"],
+            "review_message_id": immutable["review"]["message_id"],
+            "draft_source": list(self._source_key(previous)) if previous else None,
+            "source_message_id": previous.get("message_id") if previous else None,
+            "state": record.get("state"),
+            "smtp_attempted": record.get("smtp_attempted") is True,
+            "append_attempted": record.get("append_attempted") is True,
+        }
+
+    def _write_replay_index(self, path, payload):
+        fd, temporary = tempfile.mkstemp(prefix=".replay-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def _replay_index(self, root):
+        """Maintain a compact private replay index without reading historic .eml files."""
+        index_path = root / "replay.index"
+        records = {}
+        dirty = False
+        if index_path.exists():
+            try:
+                loaded = json.loads(private_read(index_path, 8 * 1024 * 1024))
+                if isinstance(loaded, dict) and loaded.get("version") == 1 and isinstance(loaded.get("records"), dict):
+                    records = loaded["records"]
+                else:
+                    dirty = True
+            except Exception:
+                records = {}
+                dirty = True
+        for path in root.glob("*.json"):
+            pid = path.stem
+            if not PREVIEW_ID.fullmatch(pid):
+                continue
+            st = path.stat()
+            cached = records.get(pid)
+            if (isinstance(cached, dict) and not cached.get("pruned") and
+                    cached.get("mtime_ns") == st.st_mtime_ns and cached.get("size") == st.st_size):
+                continue
+            _, other = self._load_meta(root, pid)
+            records[pid] = self._replay_entry(other, st)
+            dirty = True
+        if dirty:
+            try:
+                self._write_replay_index(index_path, {"version": 1, "records": records})
+            except OSError:
+                pass  # Index is an acceleration cache; verified records are still in memory.
+        return records
+
+    def _prevent_source_replay(self, root, source, preview_id=None, message_id=None, *, _records=None):
         if not source:
             return
-        for path in root.glob("*.json"):
-            if path.stem == preview_id:
+        records = self._replay_index(root) if _records is None else _records
+        target_key = list(self._source_key(source))
+        for pid, entry in records.items():
+            if pid == preview_id:
                 continue
-            _, other, _ = self._load(root, path.stem)
-            immutable = other["immutable"]
-            previous = immutable.get("draft_source")
-            same_source = previous and self._source_key(previous) == self._source_key(source)
+            if entry.get("operation") != "send":
+                continue
+            if not (entry.get("smtp_attempted") is True or entry.get("state") == "attempted"):
+                continue
+            same_source = entry.get("draft_source") == target_key
             same_message = (message_id is not None and
-                            immutable["review"]["account"] == source["account"] and
-                            immutable["review"]["message_id"] == message_id)
-            if (immutable.get("operation") == "send" and (same_source or same_message) and
-                    (other.get("smtp_attempted") is True or other["state"] == "attempted")):
+                            entry.get("account") == source["account"] and
+                            entry.get("review_message_id") == message_id)
+            if same_source or same_message:
                 raise DraftError("DRAFT_SOURCE_SEND_ALREADY_ATTEMPTED")
 
     @public
@@ -551,6 +625,10 @@ class SendService(DraftService):
                   "smtp_submissions": 0, "mailbox_writes": 0}
         if record.get("error_code"):
             result["error_code"] = record["error_code"]
+        if record.get("smtp_code") is not None:
+            result["smtp_code"] = record["smtp_code"]
+        if record.get("refused_recipients"):
+            result["refused_recipients"] = record["refused_recipients"]
         if record.get("journal_error_code"):
             result["journal_error_code"] = record["journal_error_code"]
         return result
@@ -572,42 +650,46 @@ class SendService(DraftService):
             record["sent_copy"].update(status="uncertain", error_code="SENT_COPY_STATUS_UNAVAILABLE")
             self._persist_outcome(path, record)
 
-    def _observe_sent(self, path, record, raw, entry, profile):
+    def _observe_sent_with_reader(self, reader, record, raw, entry):
         copy = record["sent_copy"]
         review = record["immutable"]["review"]
+        if copy.get("appenduid_invalid"):
+            raise DraftError("APPENDUID_INVALID")
+        folder, validity = self._sent(reader, entry)
+        if {"mailbox": folder, "uidvalidity": validity} != record["immutable"]["sent"]:
+            raise DraftError("SENT_FOLDER_CHANGED")
+        mapping = copy.get("mapping")
+        if mapping:
+            if mapping["uidvalidity"] != validity:
+                raise DraftError("SENT_UIDVALIDITY_CHANGED")
+            uid = mapping["uid"]
+        else:
+            status, rows = reader.client.uid("SEARCH", None, "HEADER", "Message-ID",
+                                             reader.client._quote(review["message_id"]))
+            matches = (rows[0] or b"").split() if status == "OK" and rows else []
+            if status != "OK":
+                raise DraftError("SENT_LOOKUP_FAILED")
+            if not matches:
+                raise DraftError("SENT_NOT_FOUND")
+            if len(matches) != 1 or not STABLE_ID.fullmatch(matches[0].decode("ascii")):
+                raise DraftError("SENT_NOT_FOUND_UNIQUELY")
+            uid = matches[0].decode("ascii")
+        saved, flags = self._full_raw(reader, folder, validity, uid)
+        normalized = {flag.casefold() for flag in flags}
+        if "\\deleted" in normalized or "\\draft" in normalized:
+            raise DraftError("SENT_COPY_NOT_ACTIVE")
+        if semantic(saved) != semantic(raw):
+            raise DraftError("SENT_CONTENT_MISMATCH")
+        copy.update(status="verified", receipt={"account": review["account"], "mailbox": folder,
+                    "uidvalidity": validity, "uid": uid, "message_id": review["message_id"],
+                    "semantic_sha256": digest(semantic(saved)), "flags": flags})
+        copy.pop("error_code", None)
+
+    def _observe_sent(self, path, record, raw, entry, profile):
+        copy = record["sent_copy"]
         try:
-            if copy.get("appenduid_invalid"):
-                raise DraftError("APPENDUID_INVALID")
             with self._reader(profile) as reader:
-                folder, validity = self._sent(reader, entry)
-                if {"mailbox": folder, "uidvalidity": validity} != record["immutable"]["sent"]:
-                    raise DraftError("SENT_FOLDER_CHANGED")
-                mapping = copy.get("mapping")
-                if mapping:
-                    if mapping["uidvalidity"] != validity:
-                        raise DraftError("SENT_UIDVALIDITY_CHANGED")
-                    uid = mapping["uid"]
-                else:
-                    status, rows = reader.client.uid("SEARCH", None, "HEADER", "Message-ID",
-                                                     reader.client._quote(review["message_id"]))
-                    matches = (rows[0] or b"").split() if status == "OK" and rows else []
-                    if status != "OK":
-                        raise DraftError("SENT_LOOKUP_FAILED")
-                    if not matches:
-                        raise DraftError("SENT_NOT_FOUND")
-                    if len(matches) != 1 or not STABLE_ID.fullmatch(matches[0].decode("ascii")):
-                        raise DraftError("SENT_NOT_FOUND_UNIQUELY")
-                    uid = matches[0].decode("ascii")
-                saved, flags = self._full_raw(reader, folder, validity, uid)
-                normalized = {flag.casefold() for flag in flags}
-                if "\\deleted" in normalized or "\\draft" in normalized:
-                    raise DraftError("SENT_COPY_NOT_ACTIVE")
-                if semantic(saved) != semantic(raw):
-                    raise DraftError("SENT_CONTENT_MISMATCH")
-                copy.update(status="verified", receipt={"account": review["account"], "mailbox": folder,
-                            "uidvalidity": validity, "uid": uid, "message_id": review["message_id"],
-                            "semantic_sha256": digest(semantic(saved)), "flags": flags})
-                copy.pop("error_code", None)
+                self._observe_sent_with_reader(reader, record, raw, entry)
         except Exception as exc:
             copy["status"] = "uncertain" if copy.get("append_attempted") else "not_observed"
             copy["error_code"] = exc.code if isinstance(exc, DraftError) else "SENT_READBACK_FAILED"
@@ -615,38 +697,52 @@ class SendService(DraftService):
 
     def _copy_sent(self, path, record, raw, entry, profile):
         copy = record["sent_copy"]
-        # A provider can auto-save even when local configuration expected an
-        # APPEND. Never create a duplicate or repair mismatching/ambiguous copies.
-        self._observe_sent(path, record, raw, entry, profile)
-        if copy["status"] == "verified" or copy.get("error_code") != "SENT_NOT_FOUND":
+        if copy["mode"] != "append":
+            self._observe_sent(path, record, raw, entry, profile)
             return
-        if copy["mode"] == "append":
-            try:
-                with self._reader(profile) as reader:
-                    folder, validity = self._sent(reader, entry)
-                    if {"mailbox": folder, "uidvalidity": validity} != record["immutable"]["sent"]:
-                        raise DraftError("SENT_FOLDER_CHANGED")
-                    copy.update(status="attempted", append_attempted=True)
-                    copy.pop("error_code", None)
-                    write_json(path, record)  # Durable before one permitted Sent APPEND.
-                    sock = getattr(reader.client, "sock", None)
-                    if sock is not None:
-                        sock.settimeout(UPLOAD_TIMEOUT)
-                    status, data = reader.client.append(reader.client._quote(read_access.utf7_encode(folder)),
-                                                       "(\\Seen)", None, raw)
-                    if status != "OK":
-                        raise DraftError("SENT_APPEND_NOT_CONFIRMED")
-                    try:
-                        copy["mapping"] = self._appenduid(reader.client, data)
-                    except DraftError:
-                        copy["appenduid_invalid"] = True
-                        raise
+        # Check if the provider already auto-saved a copy and, if not, perform
+        # the single authorized Sent APPEND on the same IMAP session before
+        # doing an independent readback in a fresh session.
+        should_readback = False
+        try:
+            with self._reader(profile) as reader:
+                try:
+                    self._observe_sent_with_reader(reader, record, raw, entry)
                     write_json(path, record)
-            except Exception as exc:
-                copy["status"] = "uncertain"
-                copy["error_code"] = exc.code if isinstance(exc, DraftError) else "SENT_APPEND_RESPONSE_UNCERTAIN"
+                    return
+                except DraftError as exc:
+                    if exc.code != "SENT_NOT_FOUND":
+                        copy["status"] = "uncertain" if copy.get("append_attempted") else "not_observed"
+                        copy["error_code"] = exc.code
+                        write_json(path, record)
+                        return
+                folder, validity = self._sent(reader, entry)
+                if {"mailbox": folder, "uidvalidity": validity} != record["immutable"]["sent"]:
+                    raise DraftError("SENT_FOLDER_CHANGED")
+                copy.update(status="attempted", append_attempted=True)
+                copy.pop("error_code", None)
+                write_json(path, record)  # Durable before one permitted Sent APPEND.
+                should_readback = True
+                sock = getattr(reader.client, "sock", None)
+                if sock is not None:
+                    sock.settimeout(UPLOAD_TIMEOUT)
+                status, data = reader.client.append(reader.client._quote(read_access.utf7_encode(folder)),
+                                                   "(\\Seen)", None, raw)
+                if status != "OK":
+                    raise DraftError("SENT_APPEND_NOT_CONFIRMED")
+                try:
+                    copy["mapping"] = self._appenduid(reader.client, data)
+                except DraftError:
+                    copy["appenduid_invalid"] = True
+                    raise
                 write_json(path, record)
-        self._observe_sent(path, record, raw, entry, profile)
+        except Exception as exc:
+            copy["status"] = "uncertain" if copy.get("append_attempted") else "not_observed"
+            copy["error_code"] = exc.code if isinstance(exc, DraftError) else (
+                "SENT_APPEND_RESPONSE_UNCERTAIN" if copy.get("append_attempted") else "SENT_READBACK_FAILED")
+            write_json(path, record)
+        if should_readback:
+            self._observe_sent(path, record, raw, entry, profile)
 
     def _envelope(self, record, raw):
         review = record["immutable"]["review"]
@@ -703,19 +799,21 @@ class SendService(DraftService):
                 mail_options = self._mail_options(client, raw)
                 code, _ = client.mail(sender, options=mail_options) if mail_options else client.mail(sender)
                 if code != 250:
-                    record.update(state="not_submitted", error_code="SMTP_SENDER_REFUSED")
+                    record.update(state="not_submitted", error_code="SMTP_SENDER_REFUSED", smtp_code=int(code))
                     write_json(path, record)
                     return self._send_result(record)
-                refused = False
+                refused = []
                 for recipient in recipients:
                     code, _ = client.rcpt(recipient)
-                    refused = refused or code not in (250, 251)
+                    if code not in (250, 251):
+                        refused.append({"address": recipient, "smtp_code": int(code)})
                 if refused:
                     try:
                         client.rset()
                     except Exception:
                         pass
-                    record.update(state="not_submitted", error_code="SMTP_RECIPIENT_REFUSED")
+                    record.update(state="not_submitted", error_code="SMTP_RECIPIENT_REFUSED",
+                                  refused_recipients=refused)
                     write_json(path, record)
                     return self._send_result(record)
                 # Recheck configuration/source after slow SMTP preflight, still before DATA.
@@ -741,7 +839,8 @@ class SendService(DraftService):
                             "accepted_at": dt.datetime.now(dt.timezone.utc).isoformat()})
                         record.pop("error_code", None)
                     else:
-                        record.update(state="submission_rejected", error_code="SMTP_DATA_REJECTED")
+                        record.update(state="submission_rejected", error_code="SMTP_DATA_REJECTED",
+                                      smtp_code=int(code))
                 # Acceptance persists before QUIT or any Sent-copy mutation.
                 outcome_durable = self._persist_outcome(path, record)
             if record["state"] == "submission_accepted":
@@ -771,3 +870,93 @@ class SendService(DraftService):
             if record["state"] in ("submission_accepted", "uncertain"):
                 self._safe_observe_sent(path, record, raw, entry, profile)
             return self._send_result(record)
+
+    @public
+    def prune_state(self, max_age_days=14, include_completed=False, dry_run=False):
+        """Remove old unapplied previews, downloads and (optionally) completed payloads.
+
+        Uncertain, pending and conflict records are never removed. Replay
+        protection for attempted sends and draft edits is persisted in
+        replay.index before any file is unlinked.
+        """
+        if type(max_age_days) is not int or max_age_days < 0 or max_age_days > 36500:
+            raise DraftError("INVALID_PRUNE_ARGUMENTS")
+        if not isinstance(include_completed, bool) or not isinstance(dry_run, bool):
+            raise DraftError("INVALID_PRUNE_ARGUMENTS")
+        config = self._config()
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)
+        cutoff_ts = cutoff.timestamp()
+        removed_records = removed_downloads = removed_files = freed_bytes = kept_records = 0
+        with self._lock(config) as root:
+            records = self._replay_index(root)
+            to_remove = []
+            for path in sorted(root.glob("*.json")):
+                pid = path.stem
+                if not PREVIEW_ID.fullmatch(pid):
+                    continue
+                try:
+                    _, record = self._load_meta(root, pid)
+                except Exception:
+                    kept_records += 1
+                    continue
+                state = record.get("state")
+                op = record["immutable"].get("operation", "draft")
+                eligible = state == "prepared"
+                if include_completed and not eligible:
+                    if state in ("verified", "not_submitted", "submission_rejected"):
+                        eligible = True
+                    elif state == "submission_accepted" and op == "send":
+                        sc = record.get("sent_copy") or {}
+                        eligible = sc.get("status") == "verified"
+                created = record.get("created_at")
+                try:
+                    record_ts = dt.datetime.fromisoformat(created).timestamp() if isinstance(created, str) else path.stat().st_mtime
+                except ValueError:
+                    record_ts = path.stat().st_mtime
+                if not eligible or record_ts > cutoff_ts:
+                    kept_records += 1
+                    continue
+                files = [p for p in (root / (pid + ".json"), root / (pid + ".eml"), root / (pid + ".original.eml"))
+                         if p.exists() and not p.is_symlink()]
+                to_remove.append((pid, state, files))
+            if to_remove:
+                for pid, state, _ in to_remove:
+                    entry = records.get(pid)
+                    if state == "prepared":
+                        records.pop(pid, None)
+                    elif isinstance(entry, dict):
+                        entry["pruned"] = True
+                if not dry_run:
+                    self._write_replay_index(root / "replay.index", {"version": 1, "records": records})
+                for _, _, files in to_remove:
+                    removed_records += 1
+                    for file_path in files:
+                        size = file_path.stat().st_size
+                        if not dry_run:
+                            file_path.unlink()
+                        removed_files += 1
+                        freed_bytes += size
+            downloads = root / "downloads"
+            if downloads.is_dir() and not downloads.is_symlink():
+                for child in sorted(downloads.iterdir()):
+                    if not PREVIEW_ID.fullmatch(child.name) or child.is_symlink() or not child.is_dir():
+                        continue
+                    if child.stat().st_mtime > cutoff_ts:
+                        continue
+                    subfiles = [p for p in child.iterdir() if p.is_file() and not p.is_symlink()]
+                    if len(subfiles) != len(list(child.iterdir())):
+                        continue
+                    removed_downloads += 1
+                    for file_path in subfiles:
+                        size = file_path.stat().st_size
+                        if not dry_run:
+                            file_path.unlink()
+                        removed_files += 1
+                        freed_bytes += size
+                    if not dry_run:
+                        child.rmdir()
+        return {"status": "dry_run" if dry_run else "pruned", "max_age_days": max_age_days,
+                "include_completed": include_completed, "removed_records": removed_records,
+                "removed_downloads": removed_downloads, "removed_files": removed_files,
+                "freed_bytes": freed_bytes, "kept_records": kept_records,
+                "mailbox_writes": 0, "smtp_submissions": 0}
