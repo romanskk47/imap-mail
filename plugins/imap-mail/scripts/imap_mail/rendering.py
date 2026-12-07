@@ -294,6 +294,166 @@ def text_to_html(text):
     return "".join(blocks)
 
 
+_MD_INLINE = re.compile(
+    r"`([^`\n]+)`"
+    r"|\[([^\[\]\n]+)\]\(([^()\s\n]+)\)"
+    r"|\*\*([^*\n]+(?:\*(?!\*)[^*\n]+)*)\*\*"
+    r"|(?<!\*)\*([^*\s][^*\n]*?)\*(?!\*)"
+    r"|(https?://[^\s<>()\"']+)"
+)
+_MD_UL = re.compile(r"^[ \t]*[-*][ \t]+(.+)$")
+_MD_OL = re.compile(r"^[ \t]*\d+\.[ \t]+(.+)$")
+_MD_FENCE = re.compile(r"^[ \t]*```")
+
+
+def _strip_url_trailing_punct(url):
+    trimmed = ""
+    while url and url[-1] in ".,;:!?)":
+        if url[-1] == ")" and url.count("(") >= url.count(")"):
+            break
+        trimmed = url[-1] + trimmed
+        url = url[:-1]
+    return url, trimmed
+
+
+def _render_md_inline_html(text):
+    out = []
+    pos = 0
+    for match in _MD_INLINE.finditer(text):
+        if match.start() > pos:
+            out.append(html.escape(text[pos:match.start()], quote=False))
+        code, link_label, link_url, bold, italic, bare_url = match.groups()
+        if code is not None:
+            out.append("<code>" + html.escape(code, quote=False) + "</code>")
+        elif link_label is not None:
+            safe_url = _link_target(link_url)
+            if safe_url and not any(ord(c) < 32 for c in safe_url):
+                out.append(
+                    f'<a href="{html.escape(safe_url, quote=True)}">'
+                    f"{html.escape(link_label, quote=False)}</a>"
+                )
+            else:
+                out.append(html.escape(match.group(0), quote=False))
+        elif bold is not None:
+            out.append("<strong>" + html.escape(bold, quote=False) + "</strong>")
+        elif italic is not None:
+            out.append("<em>" + html.escape(italic, quote=False) + "</em>")
+        elif bare_url is not None:
+            url, suffix = _strip_url_trailing_punct(bare_url)
+            safe_url = _link_target(url)
+            if safe_url and not any(ord(c) < 32 for c in safe_url):
+                out.append(
+                    f'<a href="{html.escape(safe_url, quote=True)}">'
+                    f"{html.escape(url, quote=False)}</a>" + html.escape(suffix, quote=False)
+                )
+            else:
+                out.append(html.escape(bare_url, quote=False))
+        pos = match.end()
+    if pos < len(text):
+        out.append(html.escape(text[pos:], quote=False))
+    return "".join(out)
+
+
+def _render_md_inline_plain(text):
+    out = []
+    pos = 0
+    for match in _MD_INLINE.finditer(text):
+        if match.start() > pos:
+            out.append(text[pos:match.start()])
+        code, link_label, link_url, bold, italic, bare_url = match.groups()
+        if code is not None:
+            out.append(code)
+        elif link_label is not None:
+            safe_url = _link_target(link_url)
+            if safe_url and not _same_link(link_label, safe_url):
+                target = safe_url[7:] if safe_url.lower().startswith("mailto:") else safe_url
+                out.append(f"{link_label} <{target}>")
+            else:
+                out.append(link_label)
+        elif bold is not None:
+            out.append(bold)
+        elif italic is not None:
+            out.append(italic)
+        elif bare_url is not None:
+            out.append(bare_url)
+        pos = match.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def markdown_to_html(text):
+    """Render safe Markdown subset (paragraphs, lists, fenced code, bold/italic/links) to HTML."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if _MD_FENCE.match(line):
+            code_lines = []
+            index += 1
+            while index < len(lines) and not _MD_FENCE.match(lines[index]):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            blocks.append("<pre><code>" + html.escape("\n".join(code_lines), quote=False) + "</code></pre>")
+            continue
+        ul_match = _MD_UL.match(line)
+        if ul_match:
+            items = []
+            while index < len(lines):
+                m = _MD_UL.match(lines[index])
+                if not m:
+                    break
+                items.append("<li>" + _render_md_inline_html(m.group(1)) + "</li>")
+                index += 1
+            blocks.append("<ul>" + "".join(items) + "</ul>")
+            continue
+        ol_match = _MD_OL.match(line)
+        if ol_match:
+            items = []
+            while index < len(lines):
+                m = _MD_OL.match(lines[index])
+                if not m:
+                    break
+                items.append("<li>" + _render_md_inline_html(m.group(1)) + "</li>")
+                index += 1
+            blocks.append("<ol>" + "".join(items) + "</ol>")
+            continue
+        if not line.strip():
+            blocks.append("<div><br></div>")
+        else:
+            blocks.append("<div>" + _render_md_inline_html(line) + "</div>")
+        index += 1
+    return "".join(blocks)
+
+
+def markdown_to_plain(text):
+    """Render safe Markdown subset to readable plain text."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = []
+    in_code = False
+    for line in lines:
+        if _MD_FENCE.match(line):
+            in_code = not in_code
+            continue
+        if in_code:
+            out.append(line)
+            continue
+        ul_match = _MD_UL.match(line)
+        if ul_match:
+            out.append("- " + _render_md_inline_plain(ul_match.group(1)))
+            continue
+        ol_match = _MD_OL.match(line)
+        if ol_match:
+            prefix = line[:line.index(".") + 1].strip()
+            out.append(f"{prefix} " + _render_md_inline_plain(ol_match.group(1)))
+            continue
+        out.append(_render_md_inline_plain(line))
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------------------
 # Untrusted source HTML -> quotable HTML
 # ---------------------------------------------------------------------------

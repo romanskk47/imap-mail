@@ -74,6 +74,7 @@ def capabilities(service, account=None):
             "read_mime_and_attachment_manifest": ["mail_read"],
             "attachment_download": ["mail_attachment_save"],
             "compose_and_reply_draft": ["mail_draft_preview", "mail_draft_apply", "mail_draft_status"],
+            "forward": ["mail_draft_preview", "mail_draft_apply", "mail_send_preview", "mail_send_apply"],
             "precise_draft_text_edit": ["mail_draft_edit_preview", "mail_draft_edit_apply", "mail_draft_edit_status"],
             "add_or_normalize_draft_attachments": ["mail_draft_attachment_preview", "mail_draft_edit_apply", "mail_draft_edit_status"],
             "smtp_send": ["mail_send_preview", "mail_send_apply", "mail_send_status"],
@@ -104,6 +105,7 @@ def capabilities(service, account=None):
             "attachment_download": ["mail_read", "mail_attachment_save"],
             "draft": ["mail_check", "mail_draft_preview", "mail_draft_apply"],
             "reply": ["mail_read", "mail_draft_preview", "mail_draft_apply"],
+            "forward": ["mail_read", "mail_draft_preview", "mail_draft_apply"],
             "edit": ["mail_read", "mail_draft_edit_preview", "mail_draft_edit_apply"],
             "attachments": ["mail_read", "mail_draft_attachment_preview", "mail_draft_edit_apply"],
             "send": ["mail_send_check", "mail_send_preview", "mail_send_apply"],
@@ -133,7 +135,7 @@ def capabilities(service, account=None):
             "Draft previews are compact over MCP: authored text and signature stay complete, the quoted original is a hashed excerpt. A closing the configured signature repeats is removed and listed in signature_overlap_removed; check warnings before apply.",
         ],
         "not_implemented": [
-            "forward", "folder_create_rename_delete", "oauth_mail_account_authentication",
+            "folder_create_rename_delete", "oauth_mail_account_authentication",
         ],
         "unknown_or_missing_operation": {
             "meaning": "An implementation gap is not a forbidden user request.",

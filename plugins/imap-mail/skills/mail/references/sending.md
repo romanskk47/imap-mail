@@ -20,11 +20,11 @@ Use `mail_send_preview`, not a draft preview. For new mail/replies use the compo
 }
 ```
 
-The full existing MIME is frozen without rebuilding the signature or files and is rechecked before DATA. Existing draft and compose fields are mutually exclusive; do not silently substitute text or recipients. This implementation supports ASCII envelope addresses and To/Cc; unsupported Bcc/Resent headers on existing drafts are rejected.
+The full existing MIME is frozen without rebuilding the signature or files and is rechecked before DATA. Existing draft and compose fields are mutually exclusive (only `retire_draft: true` may be combined with `draft` to expunge the exact sent draft after durable SMTP acceptance). This implementation supports ASCII envelope addresses and To/Cc, plus envelope-only `bcc` on compose sends (never written into MIME headers); unsupported Bcc/Resent headers on existing drafts are rejected. Compose replies may also pass `mark_answered: true` to set `\Answered` after durable SMTP acceptance.
 
 Review complete content, signature, attachment hashes, sender, recipients, subject and SMTP/Sent destination. `mail_preview_read` can reopen the same frozen ID/hash if another view is needed. Then call `mail_send_apply` with that send-preview ID/hash and `authorization: "send"` under the human's sending instruction. That marker records agent intent; it does not itself prove consent. A draft preview cannot be sent or a send preview saved through draft apply.
 
-Every recipient must be accepted before DATA; otherwise submission aborts without DATA. Existing server drafts remain after sending and are not marked answered. Their continued presence is not a reason to submit them again or remove them without authorized supported functionality.
+Every recipient must be accepted before DATA; otherwise submission aborts without DATA (and reports safe `refused_recipients` addresses and SMTP status codes). By default existing server drafts remain after sending unless `retire_draft: true` was frozen in the send preview. Their continued presence is not a reason to submit them again or remove them without authorized supported functionality.
 
 ## Interpret and recover the receipt
 

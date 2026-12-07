@@ -26,8 +26,9 @@ import uuid
 
 from . import read_access
 from .fetch_response import FetchError, fetch_records, requested_fetch
-from .rendering import (QUOTE_STYLE, SMTP_POLICY, html_to_text, sanitize_quote_html,
-                        signature_overlap, strip_apple_attachment_markers, text_to_html)
+from .rendering import (QUOTE_STYLE, SMTP_POLICY, html_to_text, markdown_to_html,
+                        markdown_to_plain, sanitize_quote_html, signature_overlap,
+                        strip_apple_attachment_markers, text_to_html)
 
 
 MAX_RAW = 16 * 1024 * 1024
@@ -657,22 +658,29 @@ class DraftService:
                 raise DraftError("MESSAGE_TOO_LARGE_OR_INCOMPLETE")
         return raw, list(record.flags)
 
-    def _source(self, reader, reply, account):
+    def _source(self, reader, reference, account, *, require_message_id=True, mismatch_code="REPLY_ACCOUNT_MISMATCH",
+                invalid_code="INVALID_REPLY_REFERENCE"):
         required = {"mailbox", "uidvalidity", "uid"}
-        if not isinstance(reply, dict) or set(reply) not in (required, required | {"account"}):
-            raise DraftError("INVALID_REPLY_REFERENCE")
-        if reply.get("account", account) != account:
-            raise DraftError("REPLY_ACCOUNT_MISMATCH")
-        raw, _ = self._raw(reader, **{k: reply[k] for k in required})
+        if not isinstance(reference, dict) or set(reference) not in (required, required | {"account"}):
+            raise DraftError(invalid_code)
+        if reference.get("account", account) != account:
+            raise DraftError(mismatch_code)
+        raw, _ = self._raw(reader, **{k: reference[k] for k in required})
         message = email.message_from_bytes(raw, policy=policy.default)
         for name in ("Message-ID", "From", "Reply-To", "To", "Cc", "Subject", "Date", "References", "In-Reply-To"):
             if len(message.get_all(name, [])) > 1:
                 raise DraftError("AMBIGUOUS_SOURCE_HEADERS")
         message_id = str(message.get("Message-ID", ""))
-        if not MESSAGE_ID.fullmatch(message_id):
-            raise DraftError("SOURCE_MESSAGE_ID_REQUIRED")
-        return message, {**{k: str(reply[k]) for k in required}, "account": account,
-                         "content_sha256": digest(raw), "message_id": message_id}
+        if require_message_id:
+            if not MESSAGE_ID.fullmatch(message_id):
+                raise DraftError("SOURCE_MESSAGE_ID_REQUIRED")
+        elif message_id and not MESSAGE_ID.fullmatch(message_id):
+            message_id = ""
+        info = {**{k: str(reference[k]) for k in required}, "account": account,
+                "content_sha256": digest(raw)}
+        if message_id:
+            info["message_id"] = message_id
+        return message, info, raw
 
     def _file(self, value, maximum):
         path = self._resolve(value).resolve(strict=True)
@@ -740,29 +748,70 @@ class DraftService:
                             "data": data})
         return results
 
+    def _forwarded_attachments(self, source_raw):
+        """Extract ordinary file attachments from a forwarded source message."""
+        from .download import parse_mime
+        mime = parse_mime(source_raw)
+        forwarded = []
+        for item in mime.attachments:
+            # Skip inline CID images (typically signatures/embedded graphics) unless explicitly marked attachment.
+            if item["disposition"] != "attachment" and (item["cid"] or item["filename"] is None):
+                continue
+            filename = item["filename"] or f"attachment-{item['part_index']}.bin"
+            header(filename)
+            data = mime.payloads[item["part_index"]]
+            if len(data) > MAX_ATTACHMENT:
+                raise DraftError("ATTACHMENT_LIMIT")
+            forwarded.append({
+                "filename": filename,
+                "bytes": len(data),
+                "sha256": item["sha256"],
+                "type": item["type"],
+                "source": "forwarded",
+                "data": data,
+            })
+        return forwarded, list(mime.unsupported_parts)
+
     @public
     def preview(self, account, body_text, from_address=None, to=None, cc=None,
-                subject=None, attachments=None, reply=None, reply_all=False):
+                subject=None, attachments=None, reply=None, reply_all=False,
+                forward=None, include_source_attachments=True, body_format="plain"):
         config = self._config()
         entry, profile = self._account(config, account, write=True)
         if not isinstance(body_text, str) or not body_text.strip() or len(body_text) > MAX_BODY or "\0" in body_text:
             raise DraftError("INVALID_BODY")
+        if body_format not in ("plain", "markdown"):
+            raise DraftError("INVALID_BODY_FORMAT")
+        if not isinstance(include_source_attachments, bool):
+            raise DraftError("INVALID_FORWARD_OPTIONS")
+        if reply is not None and forward is not None:
+            raise DraftError("REPLY_AND_FORWARD_ARE_EXCLUSIVE")
         if not isinstance(reply_all, bool) or (reply_all and reply is None):
             raise DraftError("INVALID_REPLY_MODE")
         if isinstance(reply, dict) and reply.get("account", account) != account:
             raise DraftError("REPLY_ACCOUNT_MISMATCH")
+        if isinstance(forward, dict) and forward.get("account", account) != account:
+            raise DraftError("FORWARD_ACCOUNT_MISMATCH")
         selected_from = bare_address(from_address or entry["default_from"])
         if selected_from not in entry["from_addresses"]:
             raise DraftError("FROM_NOT_ALLOWED")
         signature, inline = self._signature(entry)
         files = self._attachments(entry, attachments)
         source = None
+        forward_source = None
+        forwarded_skipped = []
         quoted = ""
         source_message = None
+        forward_message = None
+        forward_raw = None
         with self._reader(profile) as reader:
             drafts_mailbox, drafts_validity = self._drafts(reader, entry)
             if reply is not None:
-                source_message, source = self._source(reader, reply, account)
+                source_message, source, _ = self._source(reader, reply, account)
+            elif forward is not None:
+                forward_message, forward_source, forward_raw = self._source(
+                    reader, forward, account, require_message_id=False,
+                    mismatch_code="FORWARD_ACCOUNT_MISMATCH", invalid_code="INVALID_FORWARD_REFERENCE")
         if source_message is not None:
             own = {address.casefold() for address in entry["from_addresses"]}
             original_sender = addresses(str(source_message.get("Reply-To") or source_message.get("From", "")))
@@ -793,6 +842,22 @@ class DraftService:
             # Quote the sender's own HTML (allowlisted, canonical) so links,
             # lists and code blocks survive instead of a plain-text dump.
             quoted_html = sanitize_quote_html(source_html(source_message) or "")
+        elif forward_message is not None:
+            original_subject = header(str(forward_message.get("Subject", "")))
+            if subject is None:
+                subject = original_subject if re.match(r"(?i)^(fwd|fw)\s*:", original_subject) else "Fwd: " + original_subject
+            quote_headers = ["--- Forwarded message ---"] + [
+                f"{name}: {str(forward_message[name])}" for name in ("From", "Date", "Subject", "To", "Cc")
+                if forward_message.get(name)]
+            source_text = text_part(forward_message)
+            quoted = "\n".join([*quote_headers, "", source_text])
+            quoted_html = sanitize_quote_html(source_html(forward_message) or "")
+            if include_source_attachments:
+                forwarded_files, forwarded_skipped = self._forwarded_attachments(forward_raw)
+                combined = forwarded_files + files
+                if len(combined) > MAX_ATTACHMENTS or sum(item["bytes"] for item in combined) > MAX_ATTACHMENT_TOTAL:
+                    raise DraftError("ATTACHMENT_LIMIT")
+                files = combined
         recipients = addresses(to)
         copies = addresses(cc)
         seen = {a["address"].casefold() for a in recipients}
@@ -818,9 +883,11 @@ class DraftService:
                     break
                 authored = candidate
             authored, overlap, warnings = signature_overlap(authored, plain_signature)
-        signed_plain = authored + ("\n\n" + plain_signature if plain_signature else "")
+        rendered_authored_plain = markdown_to_plain(authored) if body_format == "markdown" else authored
+        rendered_authored_html = markdown_to_html(authored) if body_format == "markdown" else text_to_html(authored)
+        signed_plain = rendered_authored_plain + ("\n\n" + plain_signature if plain_signature else "")
         # One block per line: mail editors drop CSS pre-wrap and merge lines.
-        signed_html = '<div class="imap-mail-body">' + text_to_html(authored) + "</div>"
+        signed_html = '<div class="imap-mail-body">' + rendered_authored_html + "</div>"
         if signature["html"]:
             signed_html += '<div><br></div><div class="imap-mail-signature">' + signature["html"] + "</div>"
         quote = None
@@ -888,6 +955,14 @@ class DraftService:
                   "attachments": [{k: v for k, v in item.items() if k not in ("data", "path")} for item in files],
                   "reply": source, "reply_all": reply_all, "message_id": str(message["Message-ID"]),
                   "drafts_mailbox": drafts_mailbox, "drafts_uidvalidity": drafts_validity}
+        if forward_source:
+            review["forward"] = forward_source
+            review["include_source_attachments"] = include_source_attachments
+            if forwarded_skipped:
+                review["forwarded_attachments_skipped"] = forwarded_skipped
+        if body_format != "plain":
+            review["body_format"] = body_format
+            review["rendered_body_html"] = signed_html
         if quote:
             review["quote"] = quote
         if overlap:
@@ -1028,6 +1103,13 @@ class DraftService:
                     source = review["reply"]
                     if source.get("account", review["account"]) != review["account"]:
                         raise DraftError("REPLY_ACCOUNT_MISMATCH")
+                    current, _ = self._raw(reader, source["mailbox"], source["uidvalidity"], source["uid"])
+                    if digest(current) != source["content_sha256"]:
+                        raise DraftError("SOURCE_MESSAGE_CHANGED")
+                if review.get("forward"):
+                    source = review["forward"]
+                    if source.get("account", review["account"]) != review["account"]:
+                        raise DraftError("FORWARD_ACCOUNT_MISMATCH")
                     current, _ = self._raw(reader, source["mailbox"], source["uidvalidity"], source["uid"])
                     if digest(current) != source["content_sha256"]:
                         raise DraftError("SOURCE_MESSAGE_CHANGED")

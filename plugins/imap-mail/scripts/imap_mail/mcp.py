@@ -11,7 +11,7 @@ import sys
 from typing import Any
 
 SERVER_NAME = "imap-mail"
-SERVER_VERSION = "0.8.2"
+SERVER_VERSION = "0.9.0"
 LATEST_PROTOCOL = "2025-11-25"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", LATEST_PROTOCOL}
 MAX_REQUEST_BYTES = 3 * 1024 * 1024
@@ -32,6 +32,9 @@ UID = {**string(13), "pattern": r"^[1-9][0-9]{0,12}$"}
 UIDVALIDITY = {**string(20), "pattern": r"^[0-9]+$"}
 ADDRESSES = {"type": "array", "items": string(500), "maxItems": 100}
 CC = {**ADDRESSES, "description": "Cc / DW. An explicit list replaces derived Cc; merge source recipients when adding someone to a reply."}
+BCC = {**ADDRESSES, "description": "Bcc / UDW (send compose only). Used in SMTP RCPT TO envelope only; never written into MIME headers."}
+BODY_FORMAT = {"type": "string", "enum": ["plain", "markdown"],
+               "description": "plain (default) keeps authored lines verbatim; markdown renders paragraphs, lists, bold/italic, inline/fenced code and https/http/mailto links to safe HTML and clean plain text."}
 REPLY = obj({"account": ACCOUNT, "mailbox": MAILBOX, "uidvalidity": UIDVALIDITY, "uid": UID},
             ["account", "mailbox", "uidvalidity", "uid"])
 PREVIEW_ID = {**string(32, minimum=32), "pattern": r"^[0-9a-f]{32}$"}
@@ -87,11 +90,13 @@ TOOLS = [
              ["account", "message", "part_index", "expected_sha256"]),
          read_only=False, idempotent=False),
     tool("mail_draft_preview", "Prepare unsent IMAP draft preview",
-         "Freeze an unsent draft for agent review: sender, To/Cc, body, signature, source and attachments. Does not save or send; apply only within a draft request.",
+         "Freeze an unsent draft (new, reply or forward) for agent review: sender, To/Cc, body, signature, source and attachments. Does not save or send; apply only within a draft request.",
          obj({"account": ACCOUNT, "body_text": string(200000),
               "from_address": string(500), "to": ADDRESSES, "cc": CC,
               "subject": string(998), "attachments": {"type": "array", "items": string(4096), "maxItems": 10},
-              "reply": REPLY, "reply_all": {"type": "boolean"}},
+              "reply": REPLY, "reply_all": {"type": "boolean"},
+              "forward": REPLY, "include_source_attachments": {"type": "boolean"},
+              "body_format": BODY_FORMAT},
              ["account", "body_text"]), read_only=False, idempotent=False),
     tool("mail_draft_apply", "Save reviewed unsent IMAP draft",
          "Save the reviewed draft ID/hash once. Only verified proves readback; recover uncertainty with mail_draft_status on the same ID. Never sends.",
@@ -140,11 +145,14 @@ TOOLS = [
          "Check enabled SMTP TLS/login and Sent folder. No MAIL, RCPT, DATA or mailbox writes; readiness does not authorize sending.",
          obj({"account": ACCOUNT}, ["account"])),
     tool("mail_send_preview", "Freeze a message for an explicitly requested send",
-         "Freeze an explicitly requested send for agent review, including To/Cc, body and attachments. Use compose fields OR an exact existing draft, not both. Never submits mail.",
+         "Freeze an explicitly requested send for agent review, including To/Cc/Bcc, body, forward/reply and attachments. Use compose fields OR an exact existing draft (optionally with retire_draft), not both. Never submits mail.",
          obj({"account": ACCOUNT, "body_text": string(200000),
-              "from_address": string(500), "to": ADDRESSES, "cc": CC,
+              "from_address": string(500), "to": ADDRESSES, "cc": CC, "bcc": BCC,
               "subject": string(998), "attachments": {"type": "array", "items": string(4096), "maxItems": 10},
-              "reply": REPLY, "reply_all": {"type": "boolean"}, "draft": REPLY}, ["account"]),
+              "reply": REPLY, "reply_all": {"type": "boolean"}, "mark_answered": {"type": "boolean"},
+              "forward": REPLY, "include_source_attachments": {"type": "boolean"},
+              "body_format": BODY_FORMAT,
+              "draft": REPLY, "retire_draft": {"type": "boolean"}}, ["account"]),
          read_only=False, idempotent=False),
     tool("mail_send_apply", "Submit one explicitly authorized reviewed email",
          "Submit the reviewed send ID/hash only under explicit human send intent. The marker is not proof of consent. Recover uncertain DATA with same-ID mail_send_status, never resubmit. SMTP acceptance is not delivery; leaves existing drafts intact.",
@@ -262,16 +270,26 @@ def dispatch_tool(name: str, arguments: Any, *, service: Any = None, default_vie
     response_view = values.pop("response_view", default_view if name in COMPACT_DEFAULT_TOOLS else "full")
     if name in ("mail_draft_preview", "mail_send_preview") and "reply" in values and values["reply"]["account"] != values["account"]:
         raise InvalidArguments("Reply source account must match the selected account")
+    if name in ("mail_draft_preview", "mail_send_preview") and "forward" in values:
+        if values["forward"]["account"] != values["account"]:
+            raise InvalidArguments("Forward source account must match the selected account")
+        if "reply" in values:
+            raise InvalidArguments("Reply and forward are mutually exclusive")
     if name in ("mail_draft_edit_preview", "mail_draft_attachment_preview") and values["draft"]["account"] != values["account"]:
         raise InvalidArguments("Draft source account must match the selected account")
     if name == "mail_send_preview":
         if "draft" in values:
             if values["draft"]["account"] != values["account"]:
                 raise InvalidArguments("Draft source account must match the selected account")
-            if set(values) - {"account", "draft"}:
+            if set(values) - {"account", "draft", "retire_draft"}:
                 raise InvalidArguments("Existing draft and compose fields are mutually exclusive")
-        elif "body_text" not in values:
-            raise InvalidArguments("A message body or exact existing draft reference is required")
+        else:
+            if values.get("retire_draft"):
+                raise InvalidArguments("retire_draft is only valid when sending an existing draft")
+            if values.get("mark_answered") and "reply" not in values:
+                raise InvalidArguments("mark_answered is only valid when sending a reply")
+            if "body_text" not in values:
+                raise InvalidArguments("A message body or exact existing draft reference is required")
     if name == "mail_flags_preview":
         if not any(key in values for key in ("seen", "flagged")):
             raise InvalidArguments("At least one explicit flag value is required")

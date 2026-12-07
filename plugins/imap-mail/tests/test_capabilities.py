@@ -136,8 +136,9 @@ class CapabilitiesTests(unittest.TestCase):
 
     def test_real_gaps_are_not_called_forbidden(self):
         result = capabilities(FakeService([]))
-        self.assertEqual({"forward", "folder_create_rename_delete",
+        self.assertEqual({"folder_create_rename_delete",
                           "oauth_mail_account_authentication"}, set(result["not_implemented"]))
+        self.assertIn("mail_send_preview", result["implemented"]["forward"])
         self.assertEqual("move_write", result["permissions"]["move_trash_archive_folder"]["configuration_key"])
         self.assertEqual("expunge_write", result["permissions"]["permanent_delete"]["configuration_key"])
         for permission in result["permissions"].values():

@@ -485,16 +485,36 @@ class SendService(DraftService):
             if same_source or same_message:
                 raise DraftError("DRAFT_SOURCE_SEND_ALREADY_ATTEMPTED")
 
+    def _send_uidplus_available(self, reader):
+        status, rows = reader.client.capability()
+        if status != "OK" or not isinstance(rows, list):
+            raise DraftError("DRAFT_RETIRE_CAPABILITY_CHECK_FAILED")
+        caps = {item.upper() for row in rows if isinstance(row, bytes) for item in row.split()}
+        if b"UIDPLUS" not in caps:
+            raise DraftError("DRAFT_RETIRE_REQUIRES_UIDPLUS")
+
     @public
     def send_preview(self, account, body_text=None, from_address=None, to=None, cc=None,
-                     subject=None, attachments=None, reply=None, reply_all=False, draft=None):
+                     subject=None, attachments=None, reply=None, reply_all=False, draft=None,
+                     bcc=None, forward=None, include_source_attachments=True, body_format="plain",
+                     retire_draft=False, mark_answered=False):
         config = self._config()
         entry, profile = self._send_account(config, account)
         settings = self._smtp_settings(entry, profile)
+        if not isinstance(retire_draft, bool):
+            raise DraftError("INVALID_RETIRE_DRAFT")
+        if not isinstance(mark_answered, bool):
+            raise DraftError("INVALID_MARK_ANSWERED")
+        if not isinstance(include_source_attachments, bool):
+            raise DraftError("INVALID_FORWARD_OPTIONS")
+        if body_format not in ("plain", "markdown"):
+            raise DraftError("INVALID_BODY_FORMAT")
         source = None
+        bcc_list = []
         if draft is not None:
-            if (any(v is not None for v in (body_text, from_address, to, cc, subject, attachments, reply))
-                    or reply_all is not False):
+            if (any(v is not None for v in (body_text, from_address, to, cc, bcc, subject, attachments, reply, forward))
+                    or reply_all is not False or mark_answered is not False
+                    or body_format != "plain" or include_source_attachments is not True):
                 raise DraftError("DRAFT_AND_COMPOSE_ARE_EXCLUSIVE")
             required = {"mailbox", "uidvalidity", "uid"}
             if not isinstance(draft, dict) or set(draft) not in (required, required | {"account"}):
@@ -505,6 +525,8 @@ class SendService(DraftService):
                 folder, validity = self._drafts(reader, entry)
                 if draft["mailbox"] != folder or str(draft["uidvalidity"]) != validity:
                     raise DraftError("DRAFTS_FOLDER_CHANGED")
+                if retire_draft:
+                    self._send_uidplus_available(reader)
                 raw, flags = self._full_raw(reader, folder, validity, draft["uid"])
                 normalized = {flag.casefold() for flag in flags}
                 if "\\draft" not in normalized or "\\deleted" in normalized:
@@ -520,8 +542,20 @@ class SendService(DraftService):
             record = {"version": 1, "immutable": immutable, "state": "prepared",
                       "created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "receipt": None}
         else:
-            result = _SendComposer(self).preview(account, body_text, from_address, to, cc, subject,
-                                                 attachments, reply, reply_all)
+            if retire_draft:
+                raise DraftError("RETIRE_DRAFT_REQUIRES_DRAFT")
+            if mark_answered and reply is None:
+                raise DraftError("MARK_ANSWERED_REQUIRES_REPLY")
+            if bcc is not None:
+                parsed_bcc = addresses(bcc)
+                if not all(a["address"].isascii() for a in parsed_bcc):
+                    raise DraftError("SMTPUTF8_NOT_SUPPORTED")
+                bcc_list = parsed_bcc
+            result = _SendComposer(self).preview(
+                account, body_text, from_address, to, cc, subject,
+                attachments, reply, reply_all, forward=forward,
+                include_source_attachments=include_source_attachments,
+                body_format=body_format)
             preview_id = result["preview_id"]
             record = raw = None
         with self._lock(config) as root:
@@ -549,9 +583,21 @@ class SendService(DraftService):
             with self._reader(profile) as reader:
                 folder, validity = self._sent(reader, entry)
             immutable = record["immutable"]
+            review = immutable["review"]
+            # Deduplicate Bcc against visible To/Cc; never place Bcc into MIME headers.
+            visible = {a["address"].casefold() for a in addresses(review["to"]) + addresses(review["cc"])}
+            effective_bcc = [a["formatted"] for a in bcc_list if a["address"].casefold() not in visible]
             immutable.update(operation="send", smtp=settings,
                              sent={"mailbox": folder, "uidvalidity": validity}, draft_source=source)
-            review = immutable["review"]
+            if effective_bcc:
+                immutable["bcc"] = effective_bcc
+                review["bcc"] = effective_bcc
+            if retire_draft:
+                immutable["retire_draft"] = True
+                review["retire_draft"] = True
+            if mark_answered:
+                immutable["mark_answered"] = True
+                review["mark_answered"] = True
             review.pop("drafts_mailbox", None)
             review.pop("drafts_uidvalidity", None)
             review.update(operation="send", smtp=settings, sent_mailbox=folder,
@@ -559,6 +605,10 @@ class SendService(DraftService):
             record["preview_hash"] = digest(immutable)
             record["smtp_attempted"] = False
             record["sent_copy"] = {"mode": settings["sent_copy"], "status": "not_started"}
+            if retire_draft:
+                record["draft_retired"] = {"status": "not_started"}
+            if mark_answered:
+                record["reply_answered"] = {"status": "not_started"}
             self._send_prebound(self._config(), record)
             if source:
                 write_new(root / (preview_id + ".eml"), raw)
@@ -613,6 +663,13 @@ class SendService(DraftService):
             raw, _ = self._raw(reader, source["mailbox"], source["uidvalidity"], source["uid"])
             if digest(raw) != source["content_sha256"]:
                 raise DraftError("SOURCE_MESSAGE_CHANGED")
+        if review.get("forward"):
+            source = review["forward"]
+            if source.get("account", review["account"]) != review["account"]:
+                raise DraftError("FORWARD_ACCOUNT_MISMATCH")
+            raw, _ = self._raw(reader, source["mailbox"], source["uidvalidity"], source["uid"])
+            if digest(raw) != source["content_sha256"]:
+                raise DraftError("SOURCE_MESSAGE_CHANGED")
 
     def _send_result(self, record):
         result = {"status": record["state"], "operation": "send",
@@ -631,6 +688,10 @@ class SendService(DraftService):
             result["refused_recipients"] = record["refused_recipients"]
         if record.get("journal_error_code"):
             result["journal_error_code"] = record["journal_error_code"]
+        if record.get("draft_retired") is not None:
+            result["draft_retired"] = record["draft_retired"]
+        if record.get("reply_answered") is not None:
+            result["reply_answered"] = record["reply_answered"]
         return result
 
     def _persist_outcome(self, path, record):
@@ -744,13 +805,104 @@ class SendService(DraftService):
         if should_readback:
             self._observe_sent(path, record, raw, entry, profile)
 
+    def _retire_sent_draft(self, path, record, entry, profile):
+        """Retire the exact sent draft UID after durable SMTP acceptance.
+
+        Never degrades submission_accepted. Never deletes if the draft changed.
+        """
+        retired = record.setdefault("draft_retired", {"status": "not_started"})
+        source = record["immutable"].get("draft_source")
+        if not source or retired.get("status") == "verified" or retired.get("attempted"):
+            return 0
+        writes = 0
+        try:
+            with self._reader(profile) as writer:
+                folder, validity = self._drafts(writer, entry)
+                if folder != source["mailbox"] or validity != source["uidvalidity"]:
+                    raise DraftError("DRAFTS_FOLDER_CHANGED")
+                self._send_uidplus_available(writer)
+                status, _ = writer.client.select(
+                    writer.client._quote(read_access.utf7_encode(folder)), readonly=False)
+                _, values = writer.client.response("UIDVALIDITY")
+                values = [v for v in (values or []) if isinstance(v, bytes)]
+                if status != "OK" or values != [validity.encode()] or getattr(writer.client, "is_readonly", False):
+                    raise DraftError("DRAFT_RETIRE_WRITE_SELECTION_FAILED")
+                raw, flags = self._fetch_full_raw(writer, source["uid"])
+                if digest(raw) != source["content_sha256"]:
+                    raise DraftError("DRAFT_SOURCE_CHANGED")
+                if "\\draft" not in {f.casefold() for f in flags}:
+                    raise DraftError("DRAFT_FLAG_NOT_CONFIRMED")
+                retired.update(status="attempted", attempted=True)
+                write_json(path, record)
+                writes += 1
+                status, _ = writer.client.uid("STORE", source["uid"], "+FLAGS.SILENT", "(\\Deleted)")
+                if status != "OK":
+                    raise DraftError("DRAFT_RETIRE_NOT_CONFIRMED")
+                writes += 1
+                status, _ = writer.client.uid("EXPUNGE", source["uid"])
+                if status != "OK":
+                    raise DraftError("DRAFT_RETIRE_EXPUNGE_NOT_CONFIRMED")
+            with self._reader(profile) as check:
+                folder, validity = self._drafts(check, entry)
+                if folder != source["mailbox"] or validity != source["uidvalidity"]:
+                    raise DraftError("DRAFTS_FOLDER_CHANGED")
+                status, rows = check.client.uid("SEARCH", None, "UID", source["uid"])
+                present = (rows[0] or b"").split() if status == "OK" and rows and rows[0] else []
+                if status != "OK" or source["uid"].encode("ascii") in present:
+                    raise DraftError("DRAFT_RETIRE_STILL_PRESENT")
+            retired.update(status="verified", retired_uid=source["uid"], mailbox=source["mailbox"])
+            retired.pop("error_code", None)
+        except Exception as exc:
+            code = exc.code if isinstance(exc, DraftError) else "DRAFT_RETIRE_FAILED"
+            retired["status"] = "conflict" if code in {"DRAFT_SOURCE_CHANGED", "DRAFTS_FOLDER_CHANGED"} else "uncertain"
+            retired["error_code"] = code
+        self._persist_outcome(path, record)
+        return writes
+
+    def _mark_replied_answered(self, path, record, entry, profile):
+        """Set \\Answered on the verified replied-to message after durable SMTP acceptance."""
+        answered = record.setdefault("reply_answered", {"status": "not_started"})
+        source = record["immutable"]["review"].get("reply")
+        if not source or answered.get("status") == "verified" or answered.get("attempted"):
+            return 0
+        writes = 0
+        try:
+            with self._reader(profile) as writer:
+                status, _ = writer.client.select(
+                    writer.client._quote(read_access.utf7_encode(source["mailbox"])), readonly=False)
+                _, values = writer.client.response("UIDVALIDITY")
+                values = [v for v in (values or []) if isinstance(v, bytes)]
+                if status != "OK" or values != [source["uidvalidity"].encode()] or getattr(writer.client, "is_readonly", False):
+                    raise DraftError("REPLY_ANSWERED_SELECTION_FAILED")
+                raw, _ = self._fetch_full_raw(writer, source["uid"])
+                if digest(raw) != source["content_sha256"]:
+                    raise DraftError("SOURCE_MESSAGE_CHANGED")
+                answered.update(status="attempted", attempted=True)
+                write_json(path, record)
+                writes += 1
+                status, _ = writer.client.uid("STORE", source["uid"], "+FLAGS.SILENT", "(\\Answered)")
+                if status != "OK":
+                    raise DraftError("REPLY_ANSWERED_NOT_CONFIRMED")
+            with self._reader(profile) as check:
+                _, flags = self._full_raw(check, source["mailbox"], source["uidvalidity"], source["uid"])
+                if "\\answered" not in {f.casefold() for f in flags}:
+                    raise DraftError("REPLY_ANSWERED_NOT_CONFIRMED")
+            answered.update(status="verified", uid=source["uid"], mailbox=source["mailbox"])
+            answered.pop("error_code", None)
+        except Exception as exc:
+            code = exc.code if isinstance(exc, DraftError) else "REPLY_ANSWERED_FAILED"
+            answered["status"] = "conflict" if code == "SOURCE_MESSAGE_CHANGED" else "uncertain"
+            answered["error_code"] = code
+        self._persist_outcome(path, record)
+        return writes
+
     def _envelope(self, record, raw):
         review = record["immutable"]["review"]
         message = email.message_from_bytes(raw, policy=policy.default)
         if message.get("Bcc") or any(name.casefold().startswith("resent-") for name in message.keys()):
             raise DraftError("UNSUPPORTED_SEND_HEADERS")
         sender = bare_address(review["from"])
-        recipients = addresses(review["to"]) + addresses(review["cc"])
+        recipients = addresses(review["to"]) + addresses(review["cc"]) + addresses(record["immutable"].get("bcc"))
         envelope = list(dict.fromkeys(a["address"] for a in recipients))
         if not envelope:
             raise DraftError("RECIPIENT_REQUIRED")
@@ -843,6 +995,7 @@ class SendService(DraftService):
                                       smtp_code=int(code))
                 # Acceptance persists before QUIT or any Sent-copy mutation.
                 outcome_durable = self._persist_outcome(path, record)
+            extra_writes = 0
             if record["state"] == "submission_accepted":
                 if outcome_durable:
                     try:
@@ -850,13 +1003,17 @@ class SendService(DraftService):
                     except Exception:
                         record["sent_copy"].update(status="uncertain", error_code="SENT_COPY_STATUS_UNAVAILABLE")
                         self._persist_outcome(path, record)
+                    if record["immutable"].get("retire_draft"):
+                        extra_writes += self._retire_sent_draft(path, record, entry, profile)
+                    if record["immutable"].get("mark_answered"):
+                        extra_writes += self._mark_replied_answered(path, record, entry, profile)
                 else:
                     record["sent_copy"].update(status="not_started", error_code="SEND_RECEIPT_NOT_DURABLE")
             elif record["state"] == "uncertain":
                 self._safe_observe_sent(path, record, raw, entry, profile)
             result = self._send_result(record)
             result["smtp_submissions"] = 1
-            result["mailbox_writes"] = int(record["sent_copy"].get("append_attempted", False))
+            result["mailbox_writes"] = int(record["sent_copy"].get("append_attempted", False)) + extra_writes
             return result
 
     @public
