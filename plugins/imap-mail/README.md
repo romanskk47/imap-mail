@@ -1,4 +1,4 @@
-# IMAP Mail 0.9.0
+# IMAP Mail 0.9.1
 
 Agent-operated email for Codex and Claude Code: read IMAP mail, create/edit drafts, change read/star status, or send a specifically requested message over opt-in SMTP. One `mail` skill includes setup and recovery. Python 3.10+, standard library only; no Apple Mail, paid API, daemon or VPS required.
 
@@ -250,5 +250,7 @@ Version 0.8.0 adds reviewed move/trash/archive and permanent deletion. Replies a
 Version 0.8.1 removes Apple Mail's `Apple-string-attachment` class from configured signature HTML. Apple Mail deletes `<img>` elements wrapped in that class when it reopens a draft from IMAP, so signature images disappeared on edit and send. Images and their CID parts are unchanged.
 
 Version 0.8.2 fixes HTML tag-name case comparison on providers such as Exchange that lowercase tags like `<SPAN>` on APPEND, falls back to verified `APPENDUID` when draft-edit `UID SEARCH HEADER Message-ID` returns empty (GoDaddy), replaces full historic `.eml` replay scans with a compact private `replay.index` plus a safe `prune` CLI command, saves an IMAP login during `sent_copy="append"`, reports safe SMTP status codes and refused recipient addresses, supports optional `from_name` display names, and derives original recipients when replying to your own sent message.
+
+Version 0.9.1 answers searches, reads and folder lists in parallel and reuses their signed-in session for up to two idle minutes. Everything that prepares or applies a change still runs alone, on its own connection.
 
 Version 0.9.0 adds envelope-only `bcc` on compose sends (never written into MIME headers), `forward` for drafts and sends with optional original attachment preservation (`include_source_attachments`), post-acceptance `retire_draft` (for sent drafts, requiring `UIDPLUS`) and `mark_answered` (for sent replies), and safe `body_format="markdown"` HTML/plain rendering.

@@ -96,8 +96,8 @@ class SendService(DraftService):
         """
         config = self._config()
         _, profile = self._account(config, account, write=False)
-        with self._reader(profile) as reader:
-            raw, flags = self._full_raw(reader, mailbox, uidvalidity, uid)
+        raw, flags = self._read_only(
+            profile, lambda reader: self._full_raw(reader, mailbox, uidvalidity, uid))
         try:
             mime = parse_mime(raw)
             message, files = mime.message, mime.attachments
