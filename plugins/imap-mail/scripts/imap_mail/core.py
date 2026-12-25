@@ -369,6 +369,7 @@ class DraftService:
         self.config_path = Path(config_path or os.environ.get("MAIL_DRAFTS_CONFIG", "~/.config/imap-mail/settings.json")).expanduser()
         self.state_override = state_dir or os.environ.get("MAIL_DRAFTS_STATE_DIR")
         self.reader_factory = reader_factory or read_access.Reader
+        self.reader_pool = None  # Set by the MCP server; one-shot CLI calls connect directly.
 
     def _config(self, missing_ok=False):
         if not self.config_path.exists():
@@ -456,6 +457,13 @@ class DraftService:
             yield reader
         finally:
             reader.close()
+
+    def _read_only(self, profile, operation):
+        """Run one read that is safe to repeat, on a reused session when available."""
+        if self.reader_pool is not None:
+            return self.reader_pool.run(profile, operation)
+        with self._reader(profile) as reader:
+            return operation(reader)
 
     @public
     def accounts(self):
@@ -588,22 +596,19 @@ class DraftService:
     def folders(self, account):
         config = self._config()
         _, profile = self._account(config, account)
-        with self._reader(profile) as reader:
-            return reader.folders()
+        return self._read_only(profile, lambda reader: reader.folders())
 
     @public
     def search(self, account, mailbox, **kwargs):
         config = self._config()
         _, profile = self._account(config, account)
-        with self._reader(profile) as reader:
-            return reader.search(mailbox, **kwargs)
+        return self._read_only(profile, lambda reader: reader.search(mailbox, **kwargs))
 
     @public
     def read(self, account, mailbox, uidvalidity, uid):
         config = self._config()
         _, profile = self._account(config, account)
-        with self._reader(profile) as reader:
-            return reader.read(mailbox, uidvalidity, uid)
+        return self._read_only(profile, lambda reader: reader.read(mailbox, uidvalidity, uid))
 
     def _drafts(self, reader, entry):
         folders = reader.folders()["folders"]

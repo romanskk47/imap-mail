@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import contextlib
 import io
 import json
 import re
 import sys
+import threading
 from typing import Any
 
+from .reader_pool import ReaderPool
+
 SERVER_NAME = "imap-mail"
-SERVER_VERSION = "0.9.0"
+SERVER_VERSION = "0.9.1"
 LATEST_PROTOCOL = "2025-11-25"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", LATEST_PROTOCOL}
 MAX_REQUEST_BYTES = 3 * 1024 * 1024
+# Independent reads may overlap. Anything that prepares or applies a change runs alone.
+PARALLEL_READS = frozenset({"mail_folders", "mail_search", "mail_read"})
+MAX_PARALLEL_READS = 8
 
 
 def string(maximum: int = 4000, *, minimum: int = 1) -> dict[str, Any]:
@@ -403,30 +410,61 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config")
     parser.add_argument("--state-dir")
     args = parser.parse_args(argv)
-    service = None
-    for line in sys.stdin:
+    output, write_lock, quiet = sys.stdout, threading.Lock(), io.StringIO()
+
+    def send(response: dict[str, Any] | None) -> None:
+        if response is not None:
+            text = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+            with write_lock:
+                print(text, file=output, flush=True)
+
+    def answer(request: Any, service: Any) -> None:
         try:
-            if len(line.encode("utf-8")) > MAX_REQUEST_BYTES:
-                response = rpc_error(None, -32600, "Request too large")
-            else:
-                request = json.loads(line)
-                # Defer profile/config access until an actual tool call.
-                if isinstance(request, dict) and request.get("method") == "tools/call" and "id" in request and service is None:
-                    try:
-                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                            service = make_service(args.config, args.state_dir)
-                    except Exception as exc:
-                        response = rpc_result(request.get("id"), tool_result(error_payload(exc), is_error=True))
-                        print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
-                        continue
-                response = handle_request(request, service=service)
-        except (json.JSONDecodeError, UnicodeError):
-            response = rpc_error(None, -32700, "Parse error")
+            response = handle_request(request, service=service)
         except Exception:
             response = rpc_error(None, -32603, "Internal error")
-        if response is not None:
-            print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
+        send(response)
 
+    service = None
+    running: set[Future] = set()
+    # Tool calls silence helper output by swapping the global streams. Hold them
+    # silenced here so overlapping reads can never restore or capture the real one.
+    with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet), \
+            ThreadPoolExecutor(MAX_PARALLEL_READS, thread_name_prefix="mail-read") as pool:
+        for line in sys.stdin:
+            try:
+                if len(line.encode("utf-8")) > MAX_REQUEST_BYTES:
+                    send(rpc_error(None, -32600, "Request too large"))
+                    continue
+                request = json.loads(line)
+            except (json.JSONDecodeError, UnicodeError):
+                send(rpc_error(None, -32700, "Parse error"))
+                continue
+            except Exception:
+                send(rpc_error(None, -32603, "Internal error"))
+                continue
+            tool_call = isinstance(request, dict) and request.get("method") == "tools/call" and "id" in request
+            # Defer profile/config access until an actual tool call.
+            if tool_call and service is None:
+                try:
+                    service = make_service(args.config, args.state_dir)
+                    service.reader_pool = ReaderPool(service.reader_factory)
+                except Exception as exc:
+                    service = None
+                    send(rpc_result(request.get("id"), tool_result(error_payload(exc), is_error=True)))
+                    continue
+            params = request.get("params") if tool_call else None
+            name = params.get("name") if isinstance(params, dict) else None
+            if isinstance(name, str) and name in PARALLEL_READS:
+                running = {future for future in running if not future.done()}
+                running.add(pool.submit(answer, request, service))
+                continue
+            if tool_call:
+                wait(running)  # Every other tool keeps its place after the reads sent before it.
+            answer(request, service)
+        wait(running)
+        if service is not None:
+            service.reader_pool.close()
 
 if __name__ == "__main__":
     main()
