@@ -250,12 +250,8 @@ class Reader:
             raise MailError('INVALID_SEARCH')
         validity, count = self.select(mailbox)
         criteria = []
-        charset = None
-        if query:
-            safe_text(query)
-            charset = 'UTF-8' if not query.isascii() else None
-            quoted = self.client._quote(query)
-            criteria += [field, quoted.encode('utf-8') if isinstance(quoted,str) else quoted]
+        if query and safe_text(query).isascii():
+            criteria += [field, self.client._quote(query)]
         if since:
             criteria += ['SINCE', date_filter(since)]
         if before:
@@ -264,16 +260,37 @@ class Reader:
             if before_uid <= 1:
                 return {'account':self.profile['id'], 'mailbox':mailbox,'uidvalidity':validity,'messages':[], 'next_before_uid':None,'matched':0}
             criteria += ['UID', f'1:{before_uid-1}']
-        status, data = self.client.uid('SEARCH', charset, *(criteria or ['ALL']))
+        fragment = None
+        if query and not query.isascii():
+            # RFC 3501: a non-ASCII term needs the CHARSET keyword and a literal.
+            # imaplib appends the literal to the command, so this term goes last.
+            self.client.literal = query.encode('utf-8')
+            status, data = self.client.uid('SEARCH', 'CHARSET', 'UTF-8', *criteria, field)
+            if status != 'OK' and b'BADCHARSET' in (data[0] or b''):
+                # Exchange searches US-ASCII only: ask for the longest ASCII part, then narrow below.
+                fragment = max(re.findall(r'[ -~]+', query), key=len, default='').strip()
+                if len(fragment) < 3:
+                    raise MailError('SEARCH_CHARSET_UNSUPPORTED')
+                status, data = self.client.uid('SEARCH', *criteria, field, self.client._quote(fragment))
+        else:
+            status, data = self.client.uid('SEARCH', *(criteria or ['ALL']))
         if status != 'OK':
             raise MailError('SEARCH_FAILED')
         uids = sorted((int(x) for x in (data[0] or b'').split()), reverse=True)
+        if fragment and field != 'TEXT':
+            if len(uids) > 2000:
+                raise MailError('SEARCH_TOO_BROAD')
+            pages = [self.headers(uids[i:i+100]) for i in range(0, len(uids), 100)]
+            uids = [int(m['uid']) for page in pages for m in page
+                    if query.casefold() in m[field.capitalize()].casefold()]
         if exclude_uids is not None:
             excluded={int(x) for x in exclude_uids}
             uids=[uid for uid in uids if uid not in excluded]
         selected = uids[:limit]
         messages = self.headers(selected)
-        return dict(account=self.profile['id'], mailbox=mailbox, uidvalidity=validity,
+        # Body search on such a server cannot be narrowed here, so say what was really searched.
+        partial = {'searched_part_only': fragment} if fragment and field == 'TEXT' else {}
+        return dict(**partial, account=self.profile['id'], mailbox=mailbox, uidvalidity=validity,
                     mailbox_count=count, matched=len(uids), messages=messages,
                     next_before_uid=selected[-1] if len(uids)>limit else None,
                     contentTrust='untrusted email')
